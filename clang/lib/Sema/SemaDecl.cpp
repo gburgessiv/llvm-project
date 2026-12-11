@@ -10257,6 +10257,105 @@ static bool isStdBuiltin(ASTContext &Ctx, FunctionDecl *FD,
   }
 }
 
+/// Determine whether a C-linkage declaration matches a known builtin marked
+/// with IgnoreSignature (allowTypeMismatch). Builtins whose POSIX/platform
+/// signatures vary by target types (e.g., mode_t, ssize_t, socklen_t, nfds_t,
+/// struct pollfd) use IgnoreSignature because their prototypes cannot be
+/// expressed in Builtins.td, so we validate their general shape here to avoid
+/// attaching BuiltinAttr (and implied attributes like NoThrow) to unrelated
+/// declarations.
+static bool isIgnoreSignatureBuiltin(const ASTContext &Ctx,
+                                     const FunctionDecl *FD,
+                                     unsigned BuiltinID) {
+  const auto *FPT = FD->getType()->getAs<FunctionProtoType>();
+  auto HasArity = [&](unsigned N) {
+    return FPT && !FPT->isDependentType() && !FPT->isVariadic() &&
+           FPT->getNumParams() == N;
+  };
+  auto IsRecordPtrNamed = [](QualType Ty, StringRef Name) {
+    const auto *PT = Ty->getAs<PointerType>();
+    if (!PT)
+      return false;
+    const RecordDecl *RD = PT->getPointeeType()->getAsRecordDecl();
+    return RD && !RD->isUnion() && RD->getIdentifier() && RD->getName() == Name;
+  };
+  auto IsSockaddrPtr = [&](QualType Ty) {
+    // Under _GNU_SOURCE in C mode, glibc's <sys/socket.h> declares recvfrom's
+    // and sendto's address parameter as a transparent_union (__SOCKADDR_ARG /
+    // __CONST_SOCKADDR_ARG) whose first field is '(const) struct sockaddr *'.
+    if (const RecordType *UT = Ty->getAsUnionType()) {
+      if (const RecordDecl *UD = UT->getDecl()->getDefinition();
+          UD && UD->hasAttr<TransparentUnionAttr>() && !UD->field_empty())
+        Ty = UD->field_begin()->getType();
+    }
+    return IsRecordPtrNamed(Ty, "sockaddr");
+  };
+
+  switch (BuiltinID) {
+  case Builtin::BIumask: {
+    // mode_t umask(mode_t); POSIX mode_t is at least 16 bits (e.g., unsigned
+    // short on Darwin/BSDs, unsigned int on glibc/musl/Bionic, int on
+    // Windows/sloppy forward declarations).
+    auto IsModeType = [&](QualType Ty) {
+      return Ty->isIntegerType() && Ctx.getIntWidth(Ty) >= 16;
+    };
+    return HasArity(1) && IsModeType(FPT->getReturnType()) &&
+           IsModeType(FPT->getParamType(0));
+  }
+
+  case Builtin::BIrecv:
+  case Builtin::BIrecvfrom:
+  case Builtin::BIsend:
+  case Builtin::BIsendto: {
+    // ssize_t recv(int, void *, size_t, int) /
+    // ssize_t send(int, const void *, size_t, int) (Windows uses SOCKET,
+    // [const] char *, int, int returning int).
+    bool IsFromOrTo =
+        BuiltinID == Builtin::BIrecvfrom || BuiltinID == Builtin::BIsendto;
+    if (!HasArity(IsFromOrTo ? 6 : 4) || !FPT->getReturnType()->isIntegerType())
+      return false;
+    if (!FPT->getParamType(0)->isIntegerType() ||
+        !FPT->getParamType(1)->isPointerType() ||
+        !FPT->getParamType(2)->isIntegerType() ||
+        !FPT->getParamType(3)->isIntegerType())
+      return false;
+    if (!IsFromOrTo)
+      return true;
+    if (!IsSockaddrPtr(FPT->getParamType(4)))
+      return false;
+    QualType AddrLenTy = FPT->getParamType(5);
+    if (BuiltinID == Builtin::BIrecvfrom) {
+      const auto *PT = AddrLenTy->getAs<PointerType>();
+      return PT && PT->getPointeeType()->isIntegerType();
+    }
+    return AddrLenTy->isIntegerType();
+  }
+
+  case Builtin::BIpoll:
+  case Builtin::BIppoll:
+  case Builtin::BIppoll64: {
+    // int poll(struct pollfd *, nfds_t, int);
+    // int ppoll[64](struct pollfd *, nfds_t, const struct timespec *,
+    //               const sigset[64]_t *);
+    // Note: struct pollfd may be forward-declared (incomplete) here and
+    // completed before a call site.
+    bool IsPPoll = BuiltinID != Builtin::BIpoll;
+    if (!HasArity(IsPPoll ? 4 : 3) || !FPT->getReturnType()->isIntegerType())
+      return false;
+    if (!IsRecordPtrNamed(FPT->getParamType(0), "pollfd") ||
+        !FPT->getParamType(1)->isIntegerType())
+      return false;
+    if (!IsPPoll)
+      return FPT->getParamType(2)->isIntegerType();
+    return IsRecordPtrNamed(FPT->getParamType(2), "timespec") &&
+           FPT->getParamType(3)->isPointerType();
+  }
+
+  default:
+    return true;
+  }
+}
+
 void Sema::addImplicitCallingConvAbiTag(FunctionDecl *FD) {
   const auto *FT = FD->getType()->getAs<FunctionType>();
   if (!FT)
@@ -11291,34 +11390,40 @@ Sema::ActOnFunctionDeclarator(Scope *S, Declarator &D, DeclContext *DC,
     }
   }
 
-  // If this is the first declaration of a library builtin function, add
-  // attributes as appropriate.
-  if (!D.isRedeclaration()) {
-    if (IdentifierInfo *II = Previous.getLookupName().getAsIdentifierInfo()) {
-      if (unsigned BuiltinID = II->getBuiltinID()) {
-        bool InStdNamespace = Context.BuiltinInfo.isInStdNamespace(BuiltinID);
-        if (!InStdNamespace &&
-            NewFD->getDeclContext()->getRedeclContext()->isFileContext()) {
-          if (NewFD->getLanguageLinkage() == CLanguageLinkage) {
-            // Validate the type matches unless this builtin is specified as
-            // matching regardless of its declared type.
-            if (Context.BuiltinInfo.allowTypeMismatch(BuiltinID)) {
+  // If this is the first declaration of a library builtin function (or a valid
+  // redeclaration of an allowTypeMismatch builtin that does not yet carry
+  // BuiltinAttr, e.g., a prototyped redeclaration after a K&R non-prototype
+  // declaration), add attributes as appropriate.
+  if (IdentifierInfo *II = Previous.getLookupName().getAsIdentifierInfo()) {
+    if (unsigned BuiltinID = II->getBuiltinID()) {
+      bool InStdNamespace = Context.BuiltinInfo.isInStdNamespace(BuiltinID);
+      if (!InStdNamespace &&
+          NewFD->getDeclContext()->getRedeclContext()->isFileContext()) {
+        if (NewFD->getLanguageLinkage() == CLanguageLinkage) {
+          // Validate the declared type matches the builtin signature. For
+          // builtins marked allowTypeMismatch (IgnoreSignature /
+          // CustomTypeChecking), fall back to custom shape validation where
+          // applicable rather than matching a fixed Builtins.td prototype.
+          if (Context.BuiltinInfo.allowTypeMismatch(BuiltinID)) {
+            if ((!D.isRedeclaration() ||
+                 (!NewFD->isInvalidDecl() && !NewFD->hasAttr<BuiltinAttr>())) &&
+                isIgnoreSignatureBuiltin(Context, NewFD, BuiltinID))
               NewFD->addAttr(BuiltinAttr::CreateImplicit(Context, BuiltinID));
-            } else {
-              ASTContext::GetBuiltinTypeError Error;
-              LookupNecessaryTypesForBuiltin(S, BuiltinID);
-              QualType BuiltinType = Context.GetBuiltinType(BuiltinID, Error);
+          } else if (!D.isRedeclaration()) {
+            ASTContext::GetBuiltinTypeError Error;
+            LookupNecessaryTypesForBuiltin(S, BuiltinID);
+            QualType BuiltinType = Context.GetBuiltinType(BuiltinID, Error);
 
-              if (!Error && !BuiltinType.isNull() &&
-                  Context.hasSameFunctionTypeIgnoringExceptionSpec(
-                      NewFD->getType(), BuiltinType))
-                NewFD->addAttr(BuiltinAttr::CreateImplicit(Context, BuiltinID));
-            }
+            if (!Error && !BuiltinType.isNull() &&
+                Context.hasSameFunctionTypeIgnoringExceptionSpec(
+                    NewFD->getType(), BuiltinType))
+              NewFD->addAttr(BuiltinAttr::CreateImplicit(Context, BuiltinID));
           }
-        } else if (InStdNamespace && NewFD->isInStdNamespace() &&
-                   isStdBuiltin(Context, NewFD, BuiltinID)) {
-          NewFD->addAttr(BuiltinAttr::CreateImplicit(Context, BuiltinID));
         }
+      } else if (!D.isRedeclaration() && InStdNamespace &&
+                 NewFD->isInStdNamespace() &&
+                 isStdBuiltin(Context, NewFD, BuiltinID)) {
+        NewFD->addAttr(BuiltinAttr::CreateImplicit(Context, BuiltinID));
       }
     }
   }

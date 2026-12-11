@@ -1,6 +1,7 @@
 // RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -x c %s -verify
 // RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -x c++ %s -verify
 // RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -x c %s -DMISMATCHED_SIG -verify
+// RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -x c++ %s -DMISMATCHED_SIG -verify
 // expected-no-diagnostics
 
 // Declarations that are not the POSIX send/sendto should not trigger
@@ -17,9 +18,15 @@ struct sockaddr;
 struct other_addr;
 
 #ifdef MISMATCHED_SIG
+#ifdef __cplusplus
+extern "C" {
+#endif
 int send(int fd, const void *buf, size_t len);
 int sendto(int fd, const void *buf, size_t len, int flags,
            const struct other_addr *addr, socklen_t addrlen);
+#ifdef __cplusplus
+}
+#endif
 
 void call_mismatched_send(int fd) {
   char buf[10];

@@ -1513,11 +1513,6 @@ void Sema::checkFortifiedBuiltinMemoryFunction(FunctionDecl *FD,
 
   case Builtin::BIrecv:
   case Builtin::BIrecvfrom: {
-    unsigned ExpectedArgs = BuiltinID == Builtin::BIrecv ? 4 : 6;
-    if (TheCall->getNumArgs() != ExpectedArgs ||
-        !TheCall->getArg(1)->getType()->isPointerType() ||
-        !TheCall->getArg(2)->getType()->isIntegerType())
-      return;
     DiagID = diag::warn_fortify_source_size_mismatch;
     AccessSize = Checker.ComputeExplicitObjectSizeArgument(2);
     BufferSize = Checker.ComputeSizeArgument(1);
@@ -1526,34 +1521,6 @@ void Sema::checkFortifiedBuiltinMemoryFunction(FunctionDecl *FD,
 
   case Builtin::BIsend:
   case Builtin::BIsendto: {
-    unsigned ExpectedArgs = BuiltinID == Builtin::BIsend ? 4 : 6;
-    if (TheCall->getNumArgs() != ExpectedArgs ||
-        !TheCall->getArg(0)->getType()->isIntegerType() ||
-        !TheCall->getArg(1)->getType()->isPointerType() ||
-        !TheCall->getArg(2)->getType()->isIntegerType() ||
-        !TheCall->getArg(3)->getType()->isIntegerType())
-      return;
-    if (BuiltinID == Builtin::BIsendto) {
-      // Under _GNU_SOURCE in C mode, glibc's <sys/socket.h> declares sendto's
-      // dest_addr parameter as a transparent_union (__CONST_SOCKADDR_ARG) whose
-      // first field is 'const struct sockaddr *'.
-      QualType AddrTy = TheCall->getArg(4)->getType();
-      const RecordDecl *UnionRD = AddrTy->getAsRecordDecl();
-      if (UnionRD && UnionRD->isUnion() &&
-          UnionRD->hasAttr<TransparentUnionAttr>()) {
-        assert(!UnionRD->field_empty() &&
-               "sema created an empty transparent union");
-        AddrTy = UnionRD->field_begin()->getType();
-      }
-      QualType AddrPointeeTy = AddrTy->getPointeeType();
-      if (AddrPointeeTy.isNull())
-        return;
-      const RecordDecl *RD = AddrPointeeTy->getAsRecordDecl();
-      if (!RD || !RD->getIdentifier() || RD->getName() != "sockaddr")
-        return;
-      if (!TheCall->getArg(5)->getType()->isIntegerType())
-        return;
-    }
     DiagID = diag::warn_fortify_source_overread;
     AccessSize = Checker.ComputeExplicitObjectSizeArgument(2);
     BufferSize = Checker.ComputeSizeArgument(1);
@@ -1563,30 +1530,16 @@ void Sema::checkFortifiedBuiltinMemoryFunction(FunctionDecl *FD,
   case Builtin::BIpoll:
   case Builtin::BIppoll:
   case Builtin::BIppoll64: {
-    unsigned ExpectedArgs = BuiltinID == Builtin::BIpoll ? 3 : 4;
-    if (TheCall->getNumArgs() != ExpectedArgs ||
-        !TheCall->getArg(1)->getType()->isIntegerType())
+    if (!FD->getType()->isFunctionProtoType())
       return;
-    QualType PointeeTy = TheCall->getArg(0)->getType()->getPointeeType();
-    if (PointeeTy.isNull())
+    std::optional<unsigned> FdsIdx = Checker.TranslateIndex(0);
+    if (!FdsIdx)
       return;
-    const RecordDecl *RD = PointeeTy->getAsRecordDecl();
-    if (!RD || !RD->getIdentifier() || RD->getName() != "pollfd")
+    const auto *PT = TheCall->getArg(*FdsIdx)->getType()->getAs<PointerType>();
+    if (!PT)
       return;
-    if (BuiltinID == Builtin::BIpoll) {
-      if (!TheCall->getArg(2)->getType()->isIntegerType())
-        return;
-    } else {
-      QualType TmoPointeeTy = TheCall->getArg(2)->getType()->getPointeeType();
-      if (TmoPointeeTy.isNull())
-        return;
-      const RecordDecl *TmoRD = TmoPointeeTy->getAsRecordDecl();
-      if (!TmoRD || !TmoRD->getIdentifier() || TmoRD->getName() != "timespec" ||
-          !TheCall->getArg(3)->getType()->isPointerType())
-        return;
-    }
     std::optional<CharUnits> ElemSize =
-        Context.getTypeSizeInCharsIfKnown(PointeeTy);
+        Context.getTypeSizeInCharsIfKnown(PT->getPointeeType());
     if (!ElemSize)
       return;
     std::optional<llvm::APSInt> Count =
@@ -1749,31 +1702,34 @@ void Sema::checkFortifiedLibcArgument(FunctionDecl *FD, CallExpr *TheCall) {
     return;
 
   // Recognize the libc function by builtin identity rather than by name and
-  // system-header origin. umask is a LibBuiltin marked IgnoreSignature, so the
-  // builtin id is attached to any file-scope, C-linkage declaration of umask
-  // regardless of the libc's mode_t spelling -- including a hand-written
-  // forward declaration without <sys/stat.h>. A static/local lookalike or a
-  // C++ (non-extern-"C") declaration keeps a zero builtin id and is ignored.
+  // system-header origin. umask is a LibBuiltin marked IgnoreSignature whose
+  // signature is validated at declaration time (single integer parameter and
+  // return type of at least 16 bits), so the builtin id is attached to matching
+  // file-scope, C-linkage declarations regardless of the libc's mode_t spelling
+  // -- including a hand-written forward declaration without <sys/stat.h>. A
+  // static/local lookalike, a non-extern-"C" C++ declaration, or a mismatched
+  // C-linkage declaration keeps a zero builtin id and is ignored.
   if (FD->getBuiltinID() != Builtin::BIumask)
+    return;
+
+  // A shadowed block-scope non-prototype C redeclaration (e.g.
+  // `extern int umask();`) inherits BuiltinAttr without inheriting the
+  // prototype, so skip calls through non-prototype declarations.
+  if (!FD->getType()->isFunctionProtoType())
     return;
 
   // umask(mode_t): warn when the constant-evaluated argument has bits set
   // outside the file-permission mask (0777). Those bits are ignored.
-  if (TheCall->getNumArgs() != 1)
-    return;
-  Expr *Arg = TheCall->getArg(0);
-  // POSIX mode_t is at least 16 bits; bail out if the argument has a narrower
-  // integer type (which is not POSIX umask and would otherwise assert
-  // constructing the 0777 bitmask for widths under 9 bits).
-  if (!Arg->getType()->isIntegerType() ||
-      getASTContext().getIntWidth(Arg->getType()) < 16)
-    return;
+  assert(TheCall->getNumArgs() == 1 &&
+         "BIumask declaration must take a single parameter");
   Expr::EvalResult R;
-  if (!Arg->EvaluateAsInt(R, getASTContext()))
+  if (!TheCall->getArg(0)->EvaluateAsInt(R, getASTContext()))
     return;
   // Operate on the raw two's-complement bit pattern so that negative literals
   // (which convert to large unsigned mode_t values) are caught.
   llvm::APInt RawValue = R.Val.getInt();
+  assert(RawValue.getBitWidth() >= 16 &&
+         "BIumask parameter must be at least 16 bits wide");
   llvm::APInt Mask(RawValue.getBitWidth(), 0777);
   llvm::APInt Extra = RawValue & ~Mask;
   if (Extra == 0)

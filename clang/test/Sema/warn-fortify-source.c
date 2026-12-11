@@ -42,19 +42,25 @@ typedef unsigned int nfds_t;
 #else
 void *memcpy(void *dst, const void *src, size_t c);
 ssize_t recv(int, void *, size_t, int);
-ssize_t recvfrom(int, void *, size_t, int, struct sockaddr *, socklen_t *);
 ssize_t send(int, const void *, size_t, int);
 #ifndef __cplusplus
-// Under _GNU_SOURCE in C mode, glibc's <sys/socket.h> declares sendto's
-// dest_addr parameter as a transparent_union (__CONST_SOCKADDR_ARG) so callers
-// can pass struct sockaddr_in *, etc. without casting to struct sockaddr *.
+// Under _GNU_SOURCE in C mode, glibc's <sys/socket.h> declares recvfrom's and
+// sendto's address parameters as transparent_unions (__SOCKADDR_ARG /
+// __CONST_SOCKADDR_ARG) so callers can pass struct sockaddr_in *, etc. without
+// casting to struct sockaddr *.
 struct sockaddr_in;
+typedef union {
+  struct sockaddr *__sockaddr__;
+  struct sockaddr_in *__sockaddr_in__;
+} __SOCKADDR_ARG __attribute__((transparent_union));
 typedef union {
   const struct sockaddr *__sockaddr__;
   const struct sockaddr_in *__sockaddr_in__;
 } __CONST_SOCKADDR_ARG __attribute__((transparent_union));
+ssize_t recvfrom(int, void *, size_t, int, __SOCKADDR_ARG, socklen_t *);
 ssize_t sendto(int, const void *, size_t, int, __CONST_SOCKADDR_ARG, socklen_t);
 #else
+ssize_t recvfrom(int, void *, size_t, int, struct sockaddr *, socklen_t *);
 ssize_t sendto(int, const void *, size_t, int, const struct sockaddr *,
                socklen_t);
 #endif
@@ -472,6 +478,15 @@ void call_send_runtime(int fd, int n) {
 }
 
 #if !defined(__cplusplus) && !defined(USE_BUILTINS)
+void call_recvfrom_transparent_union(int fd, struct sockaddr *addr,
+                                     struct sockaddr_in *addr_in) {
+  char buf[10];
+  recvfrom(fd, buf, 10, 0, addr, 0);
+  recvfrom(fd, buf, 11, 0, addr, 0); // expected-warning {{'recvfrom' size argument is too large; destination buffer has size 10, but size argument is 11}}
+  recvfrom(fd, buf, 10, 0, addr_in, 0);
+  recvfrom(fd, buf, 11, 0, addr_in, 0); // expected-warning {{'recvfrom' size argument is too large; destination buffer has size 10, but size argument is 11}}
+}
+
 void call_sendto_transparent_union(int fd, const struct sockaddr *addr,
                                    const struct sockaddr_in *addr_in) {
   char buf[10];

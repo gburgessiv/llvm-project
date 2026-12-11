@@ -66,6 +66,14 @@ void call_memcpy2(void) {
 void failure_type(void *dest, char val, size_t n) __attribute__((diagnose_as_builtin(__builtin_memset, 1, 2, 3))) {} // expected-error {{'diagnose_as_builtin' attribute parameter types do not match: parameter 2 of function 'failure_type' has type 'char', but parameter 2 of function '__builtin_memset' has type 'int'}}
 
 typedef struct _IO_FILE FILE;
+typedef long ssize_t;
+typedef unsigned int socklen_t;
+typedef unsigned long nfds_t;
+typedef unsigned long sigset_t;
+typedef unsigned long sigset64_t;
+struct sockaddr;
+struct pollfd;
+struct timespec;
 
 #ifdef __cplusplus
 extern "C" {
@@ -78,6 +86,17 @@ extern void explicit_bzero(void *dst, size_t n);
 extern size_t fread_unlocked(void *ptr, size_t size, size_t nmemb, FILE *stream);
 extern size_t fwrite_unlocked(const void *ptr, size_t size, size_t nmemb, FILE *stream);
 extern char *fgets_unlocked(char *s, int size, FILE *stream);
+extern ssize_t recv(int fd, void *buf, size_t len, int flags);
+extern ssize_t recvfrom(int fd, void *buf, size_t len, int flags,
+                        struct sockaddr *addr, socklen_t *addrlen);
+extern ssize_t send(int fd, const void *buf, size_t len, int flags);
+extern ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+                      const struct sockaddr *addr, socklen_t addrlen);
+extern int poll(struct pollfd *fds, nfds_t nfds, int timeout);
+extern int ppoll(struct pollfd *fds, nfds_t nfds,
+                 const struct timespec *tmo_p, const sigset_t *sigmask);
+extern int ppoll64(struct pollfd *fds, nfds_t nfds,
+                   const struct timespec *tmo_p, const sigset64_t *sigmask);
 
 #ifdef __cplusplus
 }
@@ -133,6 +152,61 @@ void warn_my_stdio_unlocked(FILE *fp) {
   my_fgets_unlocked(0, buf, 4, fp);
   my_fgets_unlocked(0, buf, 5, fp); // expected-warning{{'fgets_unlocked' size argument is too large; destination buffer has size 4, but size argument is 5}}
   my_fgets_unlocked(0, buf, -1, fp); // expected-warning{{'fgets_unlocked' size argument is negative}}
+}
+
+ssize_t my_recv(int extra, int flags, size_t len, void *buf, int fd)
+    __attribute__((diagnose_as_builtin(recv, 5, 4, 3, 2)));
+ssize_t my_recvfrom(int extra, socklen_t *addrlen, struct sockaddr *addr,
+                    int flags, size_t len, void *buf, int fd)
+    __attribute__((diagnose_as_builtin(recvfrom, 7, 6, 5, 4, 3, 2)));
+ssize_t my_send(int extra, int flags, size_t len, const void *buf, int fd)
+    __attribute__((diagnose_as_builtin(send, 5, 4, 3, 2)));
+ssize_t my_sendto(int extra, socklen_t addrlen, const struct sockaddr *addr,
+                  int flags, size_t len, const void *buf, int fd)
+    __attribute__((diagnose_as_builtin(sendto, 7, 6, 5, 4, 3, 2)));
+int my_poll(int extra, int timeout, nfds_t nfds, struct pollfd *fds)
+    __attribute__((diagnose_as_builtin(poll, 4, 3, 2)));
+int my_ppoll(int extra, const sigset_t *sigmask, const struct timespec *tmo_p,
+             nfds_t nfds, struct pollfd *fds)
+    __attribute__((diagnose_as_builtin(ppoll, 5, 4, 3, 2)));
+int my_ppoll64(int extra, const sigset64_t *sigmask,
+               const struct timespec *tmo_p, nfds_t nfds, struct pollfd *fds)
+    __attribute__((diagnose_as_builtin(ppoll64, 5, 4, 3, 2)));
+
+void warn_my_socket_builtins(int fd) {
+  char buf[10];
+  my_recv(0, 0, 10, buf, fd);
+  my_recv(0, 0, 11, buf, fd); // expected-warning{{'recv' size argument is too large; destination buffer has size 10, but size argument is 11}}
+  my_recvfrom(0, (socklen_t *)0, (struct sockaddr *)0, 0, 10, buf, fd);
+  my_recvfrom(0, (socklen_t *)0, (struct sockaddr *)0, 0, 11, buf, fd); // expected-warning{{'recvfrom' size argument is too large; destination buffer has size 10, but size argument is 11}}
+  my_send(0, 0, 10, buf, fd);
+  my_send(0, 0, 11, buf, fd); // expected-warning{{'send' will always read past the end of the source buffer; source buffer has size 10, but the size is 11}}
+  my_sendto(0, 0, (const struct sockaddr *)0, 0, 10, buf, fd);
+  my_sendto(0, 0, (const struct sockaddr *)0, 0, 11, buf, fd); // expected-warning{{'sendto' will always read past the end of the source buffer; source buffer has size 10, but the size is 11}}
+}
+
+// struct pollfd is still incomplete here; calling poll/my_poll should not crash.
+void call_my_poll_incomplete(struct pollfd *fds) {
+  (void)poll(fds, 10, 0);
+  my_poll(0, 0, 10, fds);
+}
+
+struct pollfd {
+  int fd;
+  short events;
+  short revents;
+};
+
+void warn_my_poll_builtins(void) {
+  struct pollfd fds[2];
+  (void)poll(fds, 2, 0);
+  (void)poll(fds, 3, 0); // expected-warning{{'poll' size argument is too large; destination buffer has size 16, but size argument is 24}}
+  my_poll(0, 0, 2, fds);
+  my_poll(0, 0, 3, fds); // expected-warning{{'poll' size argument is too large; destination buffer has size 16, but size argument is 24}}
+  my_ppoll(0, (const sigset_t *)0, (const struct timespec *)0, 2, fds);
+  my_ppoll(0, (const sigset_t *)0, (const struct timespec *)0, 3, fds); // expected-warning{{'ppoll' size argument is too large; destination buffer has size 16, but size argument is 24}}
+  my_ppoll64(0, (const sigset64_t *)0, (const struct timespec *)0, 2, fds);
+  my_ppoll64(0, (const sigset64_t *)0, (const struct timespec *)0, 3, fds); // expected-warning{{'ppoll64' size argument is too large; destination buffer has size 16, but size argument is 24}}
 }
 
 #ifdef __cplusplus

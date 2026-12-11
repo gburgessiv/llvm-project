@@ -2,6 +2,10 @@
 // RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -x c++ %s -verify
 // RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -x c %s -DMISMATCHED_SIG -verify
 // RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -x c++ %s -DMISMATCHED_SIG -verify
+// RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -x c %s -DMISMATCHED_SIG2 -verify
+// RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -x c++ %s -DMISMATCHED_SIG2 -verify
+// RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -x c %s -DMISMATCHED_SIG3 -verify
+// RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -x c++ %s -DMISMATCHED_SIG3 -verify
 // expected-no-diagnostics
 
 // Declarations that are not the POSIX recv/recvfrom should not trigger
@@ -15,6 +19,7 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef unsigned int socklen_t;
 struct sockaddr;
+struct other_addr;
 
 #ifdef MISMATCHED_SIG
 #ifdef __cplusplus
@@ -30,6 +35,38 @@ void call_mismatched_recv(int fd) {
   char buf[10];
   (void)recv(fd, buf, 20);
   (void)recvfrom(fd, buf, 20, 0);
+}
+#elif defined(MISMATCHED_SIG2)
+#ifdef __cplusplus
+extern "C" {
+#endif
+ssize_t recv(void *fd, void *buf, size_t len, int flags);
+ssize_t recvfrom(int fd, void *buf, size_t len, int flags,
+                 struct other_addr *addr, socklen_t *addrlen);
+#ifdef __cplusplus
+}
+#endif
+
+void call_mismatched_recv2(int fd) {
+  char buf[10];
+  (void)recv((void *)0, buf, 20, 0);
+  (void)recvfrom(fd, buf, 20, 0, (struct other_addr *)0, (socklen_t *)0);
+}
+#elif defined(MISMATCHED_SIG3)
+#ifdef __cplusplus
+extern "C" {
+#endif
+ssize_t recv(int fd, void *buf, size_t len, void *flags);
+ssize_t recvfrom(int fd, void *buf, size_t len, int flags,
+                 struct sockaddr *addr, void *addrlen);
+#ifdef __cplusplus
+}
+#endif
+
+void call_mismatched_recv3(int fd) {
+  char buf[10];
+  (void)recv(fd, buf, 20, (void *)0);
+  (void)recvfrom(fd, buf, 20, 0, (struct sockaddr *)0, (void *)0);
 }
 #else
 static ssize_t recv(int fd, void *buf, size_t len, int flags) {
